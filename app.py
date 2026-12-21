@@ -1,4 +1,4 @@
-import json, re, uuid
+import json, re, uuid, logging
 import streamlit as st
 from google.oauth2.service_account import Credentials
 from google.auth.transport.requests import AuthorizedSession
@@ -42,11 +42,35 @@ if mode not in ['test','live']:
     st.info('지금은 설문 참여 시간이 아닙니다.')
     st.stop()
 if mode=='test': st.warning('연습 모드 · 구글시트에 저장되지 않습니다.')
+def pick(i,v):
+    if state.step==i:
+        state.answers=state.answers[:i]+[v]
+        state.step=i+1
+
+def back():
+    state.step=max(0,state.step-1)
+    state.answers=state.answers[:state.step]
+
+def diagnose(exc):
+    response=getattr(exc,"response",None)
+    status=getattr(response,'status_code',0)
+    tag={400:"CHECK_PSS4_TAB",403:"CHECK_FILE_EDITOR_OR_PROTECTED_RANGE",404:"CHECK_SHEET_ID",429:"QUOTA"}.get(status,"CHECK_JSON_OR_CONNECTION")
+    try:
+        error=response.json()['error']
+        for item in error.get('details',[]):
+            if item.get('reason') in ('SERVICE_DISABLED','ACCESS_TOKEN_SCOPE_INSUFFICIENT','RATE_LIMIT_EXCEEDED','CONSUMER_INVALID'):
+                tag=item['reason']
+        if "protected" in error.get('message','').lower(): tag="PROTECTED_RANGE"
+    except Exception:
+        pass
+    logging.getLogger("pss4").error("PSS4 Sheets HTTP %s %s %s",status,tag,type(exc).__name__)
+
 if state.get('done'):
     st.success('참여해 주셔서 감사합니다. 창을 닫아 주세요.')
 elif 'result' in state:
     q=state.result
     total=score(q)[-1]
+    if state.get('unsaved'): st.info('추가 제출 없이 내 결과만 표시합니다.')
     st.title('나의 스트레스 측정 결과')
     st.header(f'{total}점 / 16점')
     st.progress(total/16)
@@ -67,32 +91,45 @@ elif 'result' in state:
         st.rerun()
 else:
     st.title('나의 마음 들여다보기')
-    st.write('지난 한 달 동안 다음과 같은 생각이나 느낌이 얼마나 자주 들었나요?')
-    if mode=='live': st.write('참여는 자유예요. 이름과 학번은 묻지 않아요. 제출한 응답과 점수는 강사의 비공개 시트에 기록되며 강의 후 강사가 삭제합니다.')
-    retry='pending' in state
-    if not retry:
-        q=[]
-        for i,s in enumerate(questions):
-            with st.container(border=True):
-                v=st.radio(f'{i+1}. {s}',opts,index=None,key='q'+str(i))
-                q.append(None if v is None else opts.index(v))
-        st.progress((4-q.count(None))/4,text=f'{4-q.count(None)} / 4문항 완료')
+    if 'step' not in state:
+        state.step=0
+        state.answers=[]
+    i=state.step
+    st.progress(i/4,text=f'{i} / 4문항 완료 · {i*25}%')
+    if i<4:
+        st.write('지난 한 달 동안 얼마나 자주 이렇게 느꼈나요?')
+        with st.container(border=True):
+            st.caption(f'문항 {i+1} / 4')
+            st.subheader(questions[i])
+            for v,label in enumerate(opts):
+                st.button(label,key=f'answer_{i}_{v}',on_click=pick,args=(i,v),use_container_width=True)
+        if i: st.button('← 이전 문항',on_click=back)
     else:
-        q=state.pending
-        st.warning('저장을 확인하지 못했습니다. 새로고침하지 말고 잠시 후 다시 제출하세요.')
-    if st.button('다시 제출하기' if retry else '제출하기',disabled=None in q,type='primary',use_container_width=True):
+        q=state.answers
+        retry='pending' in state
         if not retry:
-            state.req=uuid.uuid4().hex
-            state.pending=q
-        try:
-            if mode=='live':
-                with st.spinner('제출 중…'): save(state.req,q,retry)
-        except Exception as e:
-            status=getattr(getattr(e,'response',None),'status_code',None)
-            state.error={400:'시트 탭 이름 PSS4 확인',403:'시트 편집 권한 및 API 확인',404:'시트 ID와 공유 설정 확인',429:'1분 후 재시도'}.get(status,'연결과 Secrets 설정 확인')
+            st.subheader('네 문항에 모두 답했어요.')
+            if mode=='live': st.caption('제출한 응답과 점수는 강사의 비공개 구글시트에 저장됩니다.')
         else:
-            state.result=q
-            del state.pending
-        st.rerun()
-    if retry: st.caption(state.get('error',''))
+            st.warning('제출을 확인하지 못했어요. 다시 시도하거나 내 결과만 확인할 수 있어요.')
+        if st.button('다시 제출하기' if retry else '제출하기',type='primary',use_container_width=True):
+            if not retry:
+                state.req=uuid.uuid4().hex
+                state.pending=True
+            try:
+                if mode=='live':
+                    with st.spinner('제출 중…'): save(state.req,q,retry)
+            except Exception as e:
+                diagnose(e)
+            else:
+                state.result=q
+                del state.pending
+            st.rerun()
+        if retry:
+            if st.button('내 결과만 보기',use_container_width=True):
+                state.unsaved=True
+                state.result=q
+                st.rerun()
+        else:
+            st.button('← 이전 문항',on_click=back)
 st.markdown('<div style="text-align:center;color:#47656a;font-size:13px;margin:32px 0">PSS-4 · Cohen et al. (1983) · 교육용 번역<br>© 2026 이성덕. All rights reserved.</div>',unsafe_allow_html=True)
